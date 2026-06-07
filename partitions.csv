@@ -1,0 +1,9 @@
+# 自定义 8MB 分区表 — 保留 OTA A/B, 砍掉未使用的 SPIFFS, 两个 app 各扩到 ~3.94MB
+# 关键: nvs 偏移保持 0x9000 不变 → Preferences 存的设置(亮度/熄屏等)升级后不丢。
+# 改了分区表后第一次必须 USB 全量刷(./build.sh -f <port>), OTA 升不了分区表本身。
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x5000,
+otadata,  data, ota,     0xe000,   0x2000,
+app0,     app,  ota_0,   0x10000,  0x3F0000,
+app1,     app,  ota_1,   0x400000, 0x3F0000,
+coredump, data, coredump,0x7F0000, 0x10000,
