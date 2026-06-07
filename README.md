@@ -61,3 +61,7 @@ cp secrets.h.example secrets.h
 - M5Cardputer（ESP32-S3，240×135 LCD，实体键盘，1520mAh 电池）
 - Cat-M / NB-IoT 模块（SIM7080G），UART 连接
 - BLE 消息提醒需 CPU 常驻 80MHz（详见 BLE 文档）
+
+## License
+
+[MIT](LICENSE) © 2026 Duan Weiye
