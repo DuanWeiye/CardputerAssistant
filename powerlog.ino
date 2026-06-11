@@ -69,6 +69,98 @@ void pwrlogAppend() {
 
 
 // =============================================================================
+// 串口导出 / 重置 (SPEC §5/§6: 屏上查看器之外仍保留串口 log 命令, 便于存档)
+//   log      → 整条环以 CSV 打印 + 摘要
+//   logclear → 清空
+//   help     → 列命令
+// Cardputer 无电流传感器, 故 CSV 只有 idx,ts,mv,pct; mA 为按 %/时间反推的估算。
+// =============================================================================
+void pwrlogDump() {
+  if (pwrlogCount < 1) { Serial.println("[PWRLOG] empty"); return; }
+  uint16_t start = (pwrlogCount == PWRLOG_CAP) ? pwrlogHead : 0;
+
+  Serial.printf("[PWRLOG] count=%u period_s=%lu cap=%u mah=%d\n",
+                pwrlogCount, (unsigned long)(PWRLOG_MS / 1000), PWRLOG_CAP, BATTERY_MAH);
+  Serial.println("idx,ts,mv,pct");
+  int   firstIdx = -1, lastIdx = -1;
+  uint8_t firstPct = 0, lastPct = 0;
+  for (uint16_t i = 0; i < pwrlogCount; i++) {
+    PwrLogEntry &e = pwrlogBuf[(start + i) % PWRLOG_CAP];
+    Serial.printf("%u,%lu,%u,%u\n", i, (unsigned long)e.ts, e.mv, e.pct);
+    if (e.mv != 0) {
+      if (firstIdx < 0) { firstIdx = i; firstPct = e.pct; }
+      lastIdx = i; lastPct = e.pct;
+    }
+    if ((i & 31) == 31) Serial.flush();   // 让慢速 USB-CDC 读端跟得上
+  }
+
+  // ── 摘要: 按样本索引差(不依赖时钟)反推平均功耗 + 续航 ──
+  float spanH = (pwrlogCount - 1) * (PWRLOG_MS / 1000.0f) / 3600.0f;
+  int   dPct  = (firstIdx >= 0) ? (int)firstPct - (int)lastPct : 0;
+  float dtH   = (firstIdx >= 0 && lastIdx > firstIdx)
+                ? (lastIdx - firstIdx) * (PWRLOG_MS / 1000.0f) / 3600.0f : 0.0f;
+  Serial.printf("[SUMMARY] span=%.2fh %d->%d%%", spanH, firstPct, lastPct);
+  if (dPct > 0 && dtH > 0.0f) {
+    float drawMa = (dPct / 100.0f * BATTERY_MAH) / dtH;
+    float enduH  = (drawMa > 0.01f) ? (float)BATTERY_MAH / drawMa : 0.0f;
+    Serial.printf(" drop=%d%%/%.2fh avg~%.1fmA endurance~%.1fh\n", dPct, dtH, drawMa, enduH);
+  } else {
+    Serial.println(" (insufficient discharge data)");
+  }
+  Serial.flush();
+}
+
+
+// 实时状态: CPU 频率 + BLE 连接态 + 电量 (随时排查)
+void pwrlogStat() {
+  const char *bs;
+  switch (bleState) {
+    case BLE_OFF:         bs = "OFF";       break;
+    case BLE_IDLE:        bs = "IDLE";      break;
+    case BLE_CONNECTED:   bs = "CONNECTED"; break;
+    case BLE_BONDED_DISC: bs = "DISC";      break;
+    default:              bs = "?";         break;
+  }
+  Serial.printf("[STAT] cpu=%uMHz ble_en=%d ble_state=%s  bat=%.2fV %d%%\n",
+                (unsigned)getCpuFrequencyMhz(), bleEnabled ? 1 : 0, bs, batV, batPct);
+  // ANCS 存活诊断: 排查"连着但不推" —— 看 NS/DS 活动龄 vs 上条通知龄
+  if (bleEnabled && bleState == BLE_CONNECTED) {
+    uint32_t now = millis();
+    Serial.printf("[ANCS] sub=%s last_act=%lus last_notif=%lus conn=%lus probe=%s\n",
+                  (ancsNS_h && ancsDS_h) ? "yes" : "NO",
+                  ancsActMs   ? (unsigned long)((now - ancsActMs)   / 1000) : 0UL,
+                  ancsNotifMs ? (unsigned long)((now - ancsNotifMs) / 1000) : 0UL,
+                  ancsConnMs  ? (unsigned long)((now - ancsConnMs)  / 1000) : 0UL,
+                  ancsProbeOut ? "waiting" : "idle");
+  }
+}
+
+
+// 非阻塞行读取: 在 loop() 每轮调用一次
+void checkSerialCommands() {
+  static char buf[24];
+  static uint8_t len = 0;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (len == 0) continue;
+      buf[len] = 0; len = 0;
+      for (char *p = buf; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;
+      if      (!strcmp(buf, "log"))      pwrlogDump();
+      else if (!strcmp(buf, "logclear")) { pwrlogClear(); Serial.println("[PWRLOG] cleared"); }
+      else if (!strcmp(buf, "stat"))     pwrlogStat();
+      else if (!strcmp(buf, "help"))     Serial.println("[CMD] log | logclear | stat | help");
+      else Serial.printf("[CMD] unknown: '%s'\n", buf);
+    } else if (len < sizeof(buf) - 1) {
+      buf[len++] = c;
+    } else {
+      len = 0;   // 溢出 → 丢弃整行
+    }
+  }
+}
+
+
+// =============================================================================
 // drawPowerContent — Page 6: 电量曲线 + 摘要 (内容区 y=29..134)
 // =============================================================================
 void drawPowerContent() {

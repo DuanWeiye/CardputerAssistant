@@ -117,11 +117,17 @@ adv->start();
 
 ### 5.1 配对（一次性，bond 持久化到 NVS）
 ```cpp
-void onConnect(...) {
-  bleState = BLE_CONNECTED;
-  if (NimBLEDevice::getNumBonds() == 0)        // 仅首次主动发起配对
-    NimBLEDevice::startSecurity(desc->conn_handle);
-  // 已 bond 则什么都不做，等 iOS 用已存 LTK 自动加密（见坑 §6.6）
+void onConnect(..., ble_gap_conn_desc *desc) {
+  bleState   = BLE_CONNECTED;
+  ancsConn   = desc->conn_handle;              // 立即记句柄（建链看门狗要用）
+  ancsConnMs = millis();
+  // ★连上即主动发起加密——无论本机有无 bond（ANCS 配件的标准做法）：
+  //   - 双方 bond 匹配 → iOS 用已存 LTK 秒加密；
+  //   - 本机有 bond 但 iOS 已"忘记设备"（单边失配）→ iOS 转为发起全新配对 →
+  //     我方触发 BLE_GAP_EVENT_REPEAT_PAIRING，NimBLE 库只删这个失配对端旧 bond
+  //     并就地重配，几秒自愈，无需手动清 bond。
+  // 切勿"已 bond 就被动空等 iOS 加密"——那会卡死成"等iOS加密"幽灵态（见坑 §6.6）。
+  NimBLEDevice::startSecurity(desc->conn_handle);
   bleUiDirty = true;                           // ★不要在这里画屏！见坑 §6.7
 }
 void onAuthenticationComplete(desc) {
@@ -203,10 +209,18 @@ static int ancsGapListener(ble_gap_event *ev, void*) {
 本机是 Server，却要当 Client 收 iOS（对端）的 notify。NimBLE 的 NOTIFY_RX 只在 `NimBLEClient.cpp` 里处理，`NimBLEServer` 不转发。
 **不改库的解法**：用 NimBLE 全局 GAP 监听 `ble_gap_event_listener_register(&listener, cb, NULL)`（bleStart 里注册一次），回调里判 `event->notify_rx.attr_handle` 路由到 NS/DS 处理。与 NimBLEServer 并存，零改库。
 
-### 6.6 重连时不要再主动 startSecurity（会死锁"配对中")
-`onConnect` 若无条件 `startSecurity`，会和 iOS 用已存 bond 发起的自动加密**撞车**，卡在"配对中"。
-**对策**：`if (getNumBonds()==0) startSecurity(); else 什么都不做`（等 iOS 自动加密）。
-（调试时可留个键调 `NimBLEDevice::deleteAllBonds()` 清本机配对重来。）
+### 6.6 ★★ onConnect 必须**无条件** startSecurity —— 单边 bond 失配靠 REPEAT_PAIRING 自愈
+> ⚠️ 本节是踩了一整天"全程断联"才纠正过来的，和老教程（包括本文早期版本）说的相反，**别再改回"已 bond 就不主动加密"**。
+
+**反面教训**：曾以为"已 bond 时 `onConnect` 别再 `startSecurity`，等 iOS 自动加密"。结果某天 iOS 侧 bond 丢了（系统升级 / "忘记此设备" / 偶发），本机 bond 还在 → **单边失配**：iOS 来连，我方傻等"iOS 自动加密"，而 iOS 在等我方配对，**双方互等 → 卡死"等iOS加密"幽灵态**，连一下就断、整天收不到通知，关开蓝牙也没用。
+
+**正解（标准做法）**：`onConnect` 里**无条件** `startSecurity(conn_handle)`：
+- 双方 bond 匹配 → iOS 用已存 LTK 秒加密，`onAuthenticationComplete(enc=1)`，毫无副作用（不会"撞车"，这是早期的误解）；
+- 单边失配 → iOS 改为发起全新配对 → 我方收到 **`BLE_GAP_EVENT_REPEAT_PAIRING`**。NimBLE 库默认就处理它（`NimBLEServer.cpp` 调 `ble_store_util_delete_peer()` **只删这一个失配对端**的旧 bond，返回 `BLE_GAP_REPEAT_PAIRING_RETRY` 就地重配）→ **几秒自愈、重订 ANCS、通知恢复，全自动**。
+
+这就是市售手环"iPhone 忘记设备后重连能自己恢复、从不要你去手环上手动解绑"的机制——**不需要、也绝不要**写"连续失败 N 次就 `deleteAllBonds()` 清全部配对"这种偷懒补丁（会误删其它正常配对）。`deleteAllBonds()` 只留给调试时手动清。
+
+**配套的死链兜底（看门狗）**：万一握手彻底卡住（链路死了但 `onDisconnect` 没触发的幽灵态），靠一个 30s 看门狗强制断开重广播让 iOS 重连重走——但**只在"本会话从未订阅成功"时计时，订上即永久解除**，所以不会动正常的空闲连接。详见 §6.11。
 
 ### 6.7 ★★ BLE 回调跑在 BLE host task，绝对不能碰 LCD / 共享画布
 `onConnect/onDisconnect`、ANCS notify 回调都在 **BLE host task** 执行。若在里面直接 `drawXxx()` 推屏，会和主 loop 的画屏**同时写同一条 SPI 总线 / 同一个 canvas** → **整屏错位/花屏**。
@@ -247,6 +261,28 @@ iOS 作为 central 用 **RPA（Resolvable Private Address）**，约每 15 分�
 
 唯一"认不出"的情况不是地址轮换，而是 **bond 丢失**（deleteAllBonds / 擦 NVS / 配对没成功）——那会退回"未配对、需重配"，不是地址错乱。**结论：不用为地址随机化写任何代码。**
 
+### 6.11 建链看门狗：只兜"幽灵态"，不动正常空闲连接
+极少数情况下链路实际已死，但 `onDisconnect` **没触发**（射频卡死 / 监督超时没正常踢链路）→ 设备自以为还 `CONNECTED`、停了广播 → iPhone 既看不到也连不上、通知全无。光靠 §6.6 的自愈够不着这种"连着但死了"。
+
+**对策**：一个**建链超时看门狗**，`onConnect` 起算，30s 内若没成功订上 ANCS，就 `disconnect()` 强制断开 → 触发 `onDisconnect` → 重新广播 → iOS 重连重走加密/发现/订阅（单边失配那一路自然走 §6.6 的 REPEAT_PAIRING）。
+
+**关键设计：只在"本会话从未订阅成功"（`bleSubbed==false`）时计时，订上即永久解除**——
+```cpp
+// 订阅成功回调里：bleSubbed = true;   // → 看门狗对本连接彻底失效
+// onDisconnect / bleStart 里：bleSubbed = false;  // 下个会话重新起算
+// blePoll() 主 loop：
+if (bleState==BLE_CONNECTED && !bleSubbed && ancsConnMs
+    && (int32_t)(millis()-ancsConnMs) >= 30000) {
+  ancsConnMs = 0;                  // 防重复触发
+  bleServer->disconnect(ancsConn); // 断→重广播→iOS重连重走
+}
+```
+- ✅ **健康连接订上 ANCS 后空闲再久也不会被断**（`bleSubbed=true` → 永不计时）——所以**不是**"每分钟重连一次"，正常人几小时没消息也稳连不掉。
+- ✅ 覆盖：握手卡死 / ANCS 发现失败 / 上面那种 `onDisconnect` 没触发的幽灵态。
+- ⚠️ 判据陷阱：`stat`/`bleState` 报 `CONNECTED` **不等于链路真活**，唯一真判据 = **发条通知看弹不弹**。
+
+> 实测副收益：把这套"无条件加密 + 自愈 + 看门狗"修好、链路全天稳连后，**功耗反而降了约 17%**（续航 ~13.4h→~16h）——因为旧版那种"连一下就断→重广播→再连"的 churn，广播和反复建链本身比稳态连接更费电。
+
 ---
 
 ## 7. 线程模型小结
@@ -265,7 +301,7 @@ iOS 作为 central 用 **RPA（Resolvable Private Address）**，约每 15 分�
 1. 装 NimBLE-Arduino（与你的 arduino-esp32 版本兼容的版本）。
 2. 抄 §3 的 4 个 UUID、§4 的广播 payload（注意 31 字节、名字进主包、solicitation 进主包）。
 3. `bleStart` 开头 `setCpuFrequencyMhz(80)`；启停遵守"先升频后 start / 先 stop 后降频"。
-4. `setSecurityAuth(true,false,true)` + `IOCap NO_INPUT_OUTPUT`；`onConnect` 仅在 `getNumBonds()==0` 时 `startSecurity`。
+4. `setSecurityAuth(true,false,true)` + `IOCap NO_INPUT_OUTPUT`；`onConnect` 里**无条件** `startSecurity`（单边 bond 失配靠库的 `REPEAT_PAIRING` 自愈，§6.6）；配 30s 建链看门狗兜幽灵态（§6.11）。
 5. `ble_gap_event_listener_register` 注册全局监听收对端 notify（§6.5）。
 6. `onAuthenticationComplete(enc)` → 安排 `ancsRetryAt = now+1500`；`blePoll()` 到点发现、EDONE 未找到则 2s 重试 ≤8 次（§6.3）。
 7. 发现 NS/CP/DS → 写 CCCD(`val_handle+1`,`{01,00}`) 订阅 → NS 收到 Added 写 GetNotificationAttributes → DS 累积解析 →（可选 GetAppAttributes 取显示名）→ 入队。

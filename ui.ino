@@ -14,12 +14,22 @@ void drawTopRow() {
   else if (sigLevel >= 1) sigColor = TFT_RED;
   else                    sigColor = TFT_DARKGREY;
 
-  for (int i = 0; i < 5; i++) {
-    int h = 3 + i * 2;
-    int x = 3 + i * 5;
-    int y = 12 - h;
-    uint16_t c = (i < sigLevel) ? sigColor : (uint16_t)0x2104;
-    canvas.fillRect(x, y, 4, h, c);
+  if (dtuParked) {
+    // 蜂窝驻车(射频关)→ 5 根等高蓝色短条(满格 1/5 高, 底对齐), 形似省略号,
+    // 与信号格同位同宽, 区分"休眠"与"没信号"。
+    const uint16_t parkBlue = 0x055F;     // 与 BLE 图标同色系蓝
+    for (int i = 0; i < 5; i++) {
+      int x = 3 + i * 5;
+      canvas.fillRect(x, 10, 4, 2, parkBlue);   // h=2 (满格 11 的约 1/5), 底边 y=12
+    }
+  } else {
+    for (int i = 0; i < 5; i++) {
+      int h = 3 + i * 2;
+      int x = 3 + i * 5;
+      int y = 12 - h;
+      uint16_t c = (i < sigLevel) ? sigColor : (uint16_t)0x2104;
+      canvas.fillRect(x, y, 4, h, c);
+    }
   }
 
   // 进入设置或OTA时始终显示时间; 仅在停留于时间内容页(page0且未进设置/OTA)时隐藏

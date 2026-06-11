@@ -8,7 +8,7 @@
 |---|---|
 | Claude / DGX / Home | 通过蜂窝 HTTPS 拉取自建 IoT 接口的数据看板 |
 | Chat | 直连 agent 后端的 AI 对话，**离线拼音输入法**（实体键盘打中文） |
-| Notify | **BLE 消息提醒**：作蓝牙外设接 iPhone 通知（ANCS），来消息亮屏弹窗、按 App 过滤、留存浏览 |
+| Notify | **BLE 消息提醒**：作蓝牙外设接 iPhone 通知（ANCS），来消息亮屏弹窗、按 App 过滤、留存浏览；标题单行截断、emoji 转义为 `[名称]`、单边解绑后自动重配（REPEAT_PAIRING 自愈）全天稳连 |
 | Power | RTC 环形缓冲记录电压曲线，估算功耗 |
 | OTA | 通过蜂窝网络从自建服务器在线升级固件 |
 
@@ -31,7 +31,8 @@
 
 ## 文档
 
-- [docs/BLE_ANCS_NOTIFY.md](docs/BLE_ANCS_NOTIFY.md) — ESP32 接入 Apple ANCS 的完整实现/移植指南（原理、UUID、广播 payload、配对/发现/订阅全流程、十大坑、线程模型、移植 checklist）。
+- [docs/BLE_ANCS_NOTIFY.md](docs/BLE_ANCS_NOTIFY.md) — ESP32 接入 Apple ANCS 的完整实现/移植指南（原理、UUID、广播 payload、配对/发现/订阅全流程、连接稳定性/单边失配自愈、坑表、线程模型、移植 checklist）。
+- [docs/ESP_IDF_MIGRATION.md](docs/ESP_IDF_MIGRATION.md) — Arduino → ESP-IDF 迁移评估：能否靠 light sleep 砍掉 BLE 常开功耗。结论：StampS3 无 32.768kHz 晶振，BLE 连接态 light sleep 走不通，净收益≈0。
 
 ## 构建 & 烧录
 

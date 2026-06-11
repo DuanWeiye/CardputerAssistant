@@ -63,10 +63,19 @@
 // ── 节电 CPU 频率 ──────────────────────────────────────────────────────────────
 #define CPU_FREQ_LOW     10
 #define CPU_FREQ_HIGH    80  // I2S/PDM 需要 PLL 激活, 10MHz 时 PLL 关闭会触发 IWDT
+// 注: 试过连上后降 40MHz 省电, 实测会把 BLE 链路搞成"幽灵连接"(设备以为连着但
+//     射频半死, iPhone 连不上、通知不推) → 40MHz 对 ANCS 不可行, BLE 期间必须 80MHz。
 
 // ── DTU 轮询间隔 ───────────────────────────────────────────────────────────────
 #define CHECK_DTU_INTERVAL_GOOD_MS   30000
 #define CHECK_DTU_INTERVAL_POOR_MS   15000
+#define CHECK_DTU_INTERVAL_SLEEP_MS  300000  // 灭屏驻车: 状态轮询拉到 5min(没人看状态页, 别每30s折腾模块); 亮屏立即刷新
+
+// ── 蜂窝按需驻车(省电) ──────────────────────────────────────────────────────────
+// 通知走 BLE, 蜂窝只在数据页/Chat/OTA 时才用 → 不用时 CFUN=0 关射频, 用到再唤醒。
+// 改 DTU_AUTO_PARK 为 0 即彻底禁用(模块常驻在网, 回到旧行为)。见 net_dtu.ino cellularNeeded。
+#define DTU_AUTO_PARK        1
+#define DTU_PARK_IDLE_MS     30000   // 不需要蜂窝持续 30s → 驻车(CFUN=0)
 
 // ── 设置默认值 ─────────────────────────────────────────────────────────────────
 #define DEFAULT_FETCH_INTERVAL_MIN    5
@@ -104,6 +113,7 @@ volatile bool isDTUReady    = false;
 volatile bool isDTUBusy     = true;
 volatile bool isDTUNeedSend = false;
 volatile bool dtuSleeping   = false;
+volatile bool dtuParked     = false;  // 蜂窝驻车中(CFUN=0 关射频省电), 顶栏显示 z; 见 net_dtu.ino
 volatile bool passthroughMode = false;
 
 int      sigLevel     = 0;
@@ -196,6 +206,8 @@ uint32_t notifHideAt   = 0;                   // 弹窗到点自动息屏时刻 
 
 bool     notifBrowse    = false;              // 主屏 m 进入的消息浏览模式
 int      notifBrowseIdx = 0;                  // 浏览当前索引
+int      notifScrollLine = 0;                 // 浏览页长消息垂直滚动行偏移
+int      notifBrowseMaxScroll = 0;            // 当前消息可滚动的最大行偏移 (drawNotifBrowse 算, 按键用)
 int      notifSel       = 0;                  // 通知页光标 (0=总开关 1=亮屏秒 2..=类别)
 int      notifScroll    = 0;                  // 通知页滚动起点
 
@@ -206,7 +218,7 @@ static int notifUnread() {
   return n;
 }
 
-// BLE 开启时 CPU 须常驻 80MHz (蓝牙协议栈需要); 否则 10MHz 省电。dB 表录音另行临时升频。
+// BLE 开启时 CPU 须常驻 80MHz (蓝牙协议栈需要; 降 40MHz 会致幽灵连接, 见上方注释); 否则 10MHz 省电。dB 表录音另行临时升频。
 static inline int cpuBase() { return bleEnabled ? CPU_FREQ_HIGH : CPU_FREQ_LOW; }
 
 // ── Claude 数据结构 ───────────────────────────────────────────────────────────
@@ -310,6 +322,7 @@ void   updateBattery();
 int    voltToPercent(float v);
 void   pwrlogInit();
 void   pwrlogAppend();
+void   checkSerialCommands();
 void   pwrlogClear();
 void   drawPowerContent();
 void   drawTopRow();
@@ -434,12 +447,20 @@ void loop() {
       notifShowing = false;
       drawMain();
     } else if (notifBrowse) {
-      // 消息浏览: ,/ 或 ;. 翻看, ` 或 m 退出 (看过的退出时清除)
+      // 消息浏览: ←,/→/ 切换消息, ↑;/↓. 滚动长消息(↓到底再按进下一条), ` 或 m 退出
       bool quit = false;
       for (char c : ks.word) {
         if (c == '`' || c == 'm' || c == 'M') { quit = true; break; }
-        if (c == ',' || c == ';') { if (notifBrowseIdx > 0) notifBrowseIdx--; }
-        else if (c == '/' || c == '.') { if (notifBrowseIdx < notifQCount - 1) notifBrowseIdx++; }
+        else if (c == ',') {                                   // ← 上一条
+          if (notifBrowseIdx > 0) { notifBrowseIdx--; notifScrollLine = 0; }
+        } else if (c == '/') {                                 // → 下一条
+          if (notifBrowseIdx < notifQCount - 1) { notifBrowseIdx++; notifScrollLine = 0; }
+        } else if (c == ';') {                                 // ↑ 上滚
+          if (notifScrollLine > 0) notifScrollLine--;
+        } else if (c == '.') {                                 // ↓ 下滚, 到底则进下一条
+          if (notifScrollLine < notifBrowseMaxScroll) notifScrollLine++;
+          else if (notifBrowseIdx < notifQCount - 1) { notifBrowseIdx++; notifScrollLine = 0; }
+        }
       }
       if (quit) { notifBrowseExit(); drawMain(); }
       else {
@@ -556,7 +577,7 @@ void loop() {
         }
         if (c == '8') { switchPage(NOTIF_PAGE); break; }
         if (c == 'm' || c == 'M') {                 // 进消息浏览 (有留存才进)
-          if (notifQCount > 0) { notifBrowse = true; notifBrowseIdx = 0; notifQueue[0].seen = true; drawMain(); }
+          if (notifQCount > 0) { notifBrowse = true; notifBrowseIdx = 0; notifScrollLine = 0; notifQueue[0].seen = true; drawMain(); }
           break;
         }
         if (c == ',') { switchPage((currentPage - 1 + NUM_PAGES) % NUM_PAGES); break; }
@@ -643,6 +664,9 @@ void loop() {
     lastPwrLogMs = millis();
     pwrlogAppend();
   }
+
+  // ── 串口命令: log / logclear / help (powerlog 存档导出, SPEC §5/§6) ──
+  checkSerialCommands();
 
   // ── 画面刷新 (dB/Chat 录音中 200ms, 其他 1s) ──
   {

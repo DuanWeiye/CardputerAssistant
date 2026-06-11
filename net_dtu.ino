@@ -3,6 +3,18 @@
 // (与 Cardputer_CatM.ino 同目录, Arduino 自动拼接为同一编译单元)
 // ==========================================================================
 
+// 蜂窝当前是否在用 → 决定是否驻车省电。通知走 BLE, 故无操作时蜂窝基本没活干。
+// 策略: 仅"用户主动操作(近期按过键)亮屏"才保持在线 → 数据页随翻随出、不等重附着;
+//   而"通知弹窗亮屏"是 BLE 来的、没按键(line 704 不刷 lastKeyTime)→ 不唤醒蜂窝, 白省一次。
+//   省电大头在无操作/灭屏(占全天 ~90%)。Chat 轮询/OTA 即使灭屏也要在线。
+static bool cellularNeeded() {
+  bool userActive = screenOn && (millis() - lastKeyTime < (uint32_t)screenOffSec * 1000UL);
+  if (userActive)             return true;   // 主动操作中: 保持在线, 用起来无延迟
+  if (chatState != CHAT_IDLE) return true;   // Chat 提交/轮询中(灭屏也要继续)
+  if (otaNeedStart)           return true;   // OTA 待启动
+  return false;
+}
+
 // =============================================================================
 // DTU FreeRTOS 任务
 // =============================================================================
@@ -10,6 +22,9 @@ void TaskDTU(void *pvParameters) {
   (void)pvParameters;
 
   uint32_t nextCheckTime = 0;
+  bool     edrxChecked   = false;   // 附着后一次性复读 CEDRXRDP 的哨兵
+  uint32_t cellIdleSince = 0;       // 蜂窝变为"不需要"的起始时刻(0=正需要); 驻车滞回用
+  uint32_t wakeStartMs   = 0;       // 唤醒(CFUN=1)发出时刻, 0=未在唤醒; 用于计时+快轮询
 
   Serial2.setRxBufferSize(16384);  // 默认256字节不足以缓冲大二进制块, 防止OTA SHREAD溢出
   Serial2.begin(CATM_BAUD, SERIAL_8N1, CATM_RX_PIN, CATM_TX_PIN);
@@ -28,11 +43,65 @@ void TaskDTU(void *pvParameters) {
 
   int noRespCount = 0;
 
+  bool prevScreenOn = true;
+
   while (true) {
     if (passthroughMode) { vTaskDelay(50); continue; }
 
+    // 灭屏→亮屏 跳变: 立即刷新一次状态(否则驻车期 5min 间隔会让信号/状态显示滞后)
+    if (screenOn && !prevScreenOn) nextCheckTime = 0;
+    prevScreenOn = screenOn;
+
+#if DTU_AUTO_PARK
+    // ── 蜂窝按需驻车/唤醒 ──────────────────────────────────────────────────────
     {
-      if ((uint32_t)millis() > nextCheckTime && !isDTUBusy) {
+      bool needed = cellularNeeded();
+      if (needed) cellIdleSince = 0;
+      else if (cellIdleSince == 0) cellIdleSince = millis();
+
+      // 驻车: 不需要蜂窝持续 DTU_PARK_IDLE_MS → 关射频
+      if (!dtuParked && !needed && cellIdleSince &&
+          (uint32_t)(millis() - cellIdleSince) >= DTU_PARK_IDLE_MS && !isDTUBusy) {
+        isDTUBusy = true;
+        logLine("DTU park CFUN=0");
+        Serial.println("[DTU] park (radio off)");
+        SendATCommand("AT+CNACT=0,0", 5000);    // 去激活承载
+        SendATCommand("AT+CFUN=0",   8000);     // 关射频(UART 不睡, 软件可 CFUN=1 唤醒, 不踩 DTR 死锁)
+        dtuParked   = true;
+        isDTUReady  = false;
+        wakeStartMs = 0;
+        sigLevel    = 0;
+        statusLine  = "蜂窝休眠";
+        isDTUBusy   = false;
+      }
+
+      // 唤醒: 重新需要蜂窝 → CFUN=1, 之后交给下方 CheckDTUStatus 走注册/PDP
+      if (dtuParked && needed && !isDTUBusy) {
+        isDTUBusy = true;
+        wakeStartMs = millis();
+        logLine("DTU wake CFUN=1");
+        Serial.println("[DTU] wake (radio on)");
+        statusLine = "蜂窝唤醒中...";
+        SendATCommand("AT+CFUN=1", 10000);
+        dtuParked     = false;
+        isDTUReady    = false;
+        nextCheckTime = 0;                       // 让下方 CheckDTUStatus 立即跑
+        isDTUBusy     = false;
+      }
+
+      // 唤醒完成计时(CheckDTUStatus 置 isDTUReady 后), 把耗时打到日志+屏幕看延迟
+      if (wakeStartMs && isDTUReady) {
+        uint32_t dt = millis() - wakeStartMs;
+        wakeStartMs = 0;
+        Serial.printf("[DTU] wake->ready %lums\n", (unsigned long)dt);
+        logLine("wake ready " + String(dt / 1000) + "s");
+        statusLine = "已联网 " + String(dt / 1000) + "s";
+      }
+    }
+#endif
+
+    {
+      if (!dtuParked && (uint32_t)millis() > nextCheckTime && !isDTUBusy) {
         isDTUBusy  = true;
         isDTUReady = CheckDTUStatus();
 
@@ -64,12 +133,24 @@ void TaskDTU(void *pvParameters) {
           noRespCount = 0;
         }
 
+        // 唤醒中(还没 ready) → 2s 快轮询抢注册; 灭屏驻车 → 5min; 亮屏 → 正常 15-30s
         nextCheckTime = (uint32_t)millis() +
-            (isDTUReady ? CHECK_DTU_INTERVAL_GOOD_MS : CHECK_DTU_INTERVAL_POOR_MS);
+            (wakeStartMs ? 2000UL
+                         : (!screenOn ? CHECK_DTU_INTERVAL_SLEEP_MS
+                                      : (isDTUReady ? CHECK_DTU_INTERVAL_GOOD_MS : CHECK_DTU_INTERVAL_POOR_MS)));
         isDTUBusy = false;
       }
 
-      if (!isDTUBusy && otaNeedStart) {
+      // eDRX 协商结果须在附着稳定后才准(init 里读得太早恒为 0)。附着 OK 后复读一次记录实际批的周期。
+      if (isDTUReady && !edrxChecked && !isDTUBusy) {
+        edrxChecked = true;
+        isDTUBusy = true;
+        String r = SendATCommand("AT+CEDRXRDP", 2000);
+        logLine("eDRX(post) " + r);
+        isDTUBusy = false;
+      }
+
+      if (isDTUReady && !isDTUBusy && otaNeedStart) {   // 驻车时先被 cellularNeeded 唤醒, ready 后再 OTA
         isDTUBusy   = true;
         otaNeedStart = false;
         performOTA();
@@ -140,6 +221,12 @@ bool ResetDTU() {
   SendATCommand("AT+CSCLK=0", 2000);
   logLine("CSCLK=0 (clear NVM sleep)");
 
+  // ⚠️必须: 模块可能被蜂窝驻车(CFUN=0)留在最小功能态(射频关+SIM NOT READY)。
+  // ResetDTU 探到"模块活着"会跳过重启, 但默认它是 CFUN=1 → 不补这条就会卡在 SIM not ready 死循环。
+  SendATCommand("AT+CFUN=1", 10000);
+  vTaskDelay(1500);                   // 给 SIM/射频上电一点时间, 后面 CPIN 还有重试兜底
+  logLine("CFUN=1 (ensure full func)");
+
   statusLine = "Checking LTE-M mode...";
   bool needCnmp = true, needCmnb = true;
   ret = SendATCommand("AT+CNMP?", 2000);
@@ -179,6 +266,14 @@ bool ResetDTU() {
 
   SendATCommand("AT+CEREG=0", 2000);
   SendATCommand("AT+CPSMS=0", 2000);
+
+  // eDRX: 拉长 CAT-M1 空闲寻呼周期省射频功耗。Act_type=4=WB-S1(LTE-M); 请求 163.84s("1001")。
+  //   设备纯 pull + 通知走 BLE → 不需下行可达性, 故可放长。批不批由网络(KDDI/povo)定,
+  //   CEDRXRDP 读回实际值仅记录, 失败不影响联网(此时已附着)。
+  //   ⚠️ 仍保持 CSCLK=0/PSM=0: eDRX 不睡 UART(AT 随时可响应), 与当年 CSCLK/DTR 死锁无关。
+  SendATCommand("AT+CEDRXS=1,4,\"1001\"", 2000);
+  ret = SendATCommand("AT+CEDRXRDP", 2000);
+  logLine("eDRX " + ret);
 
   statusLine = "Checking SIM...";
   bool simReady = false;
